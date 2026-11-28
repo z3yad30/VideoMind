@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     asr_model: str = "base"
     asr_device: str = "cpu"
     asr_compute_type: str = "int8"
+    embed_device: str = "auto"
     max_upload_bytes: int = 2 * 1024 * 1024 * 1024
     max_media_duration_seconds: int = 7200
     max_videos_per_user: int = 100

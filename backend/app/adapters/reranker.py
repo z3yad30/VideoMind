@@ -1,8 +1,12 @@
+import logging
 import threading
 from typing import Any
 
+from backend.app.adapters.device import resolve_torch_device
 from backend.app.core.config import settings
 from backend.app.ports import Reranker
+
+logger = logging.getLogger(__name__)
 
 
 class SentenceTransformerReranker:
@@ -19,7 +23,13 @@ class SentenceTransformerReranker:
                         from sentence_transformers import CrossEncoder
                     except ImportError as exc:
                         raise RuntimeError("sentence-transformers is not installed") from exc
-                    self._model = CrossEncoder(self.model_name)
+                    device = resolve_torch_device(settings.embed_device)
+                    self._model = CrossEncoder(self.model_name, device=device)
+                    logger.info(
+                        "Reranker model '%s' loaded on device: %s",
+                        self.model_name,
+                        getattr(self._model, "device", device or "auto"),
+                    )
         return self._model
 
     def rerank(

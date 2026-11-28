@@ -1,0 +1,7 @@
+# Optional: NVIDIA CUDA 12 libraries that faster-whisper needs to transcribe on the GPU.
+# Install after requirements.txt:
+#   uv pip install -r requirements-gpu.txt      (or: python -m pip install -r requirements-gpu.txt)
+# PyTorch's CUDA build (used for embeddings) is installed separately because it comes from
+# PyTorch's own package index. See README, "Optional: GPU acceleration (NVIDIA)".
+nvidia-cublas-cu12>=12,<13
+nvidia-cudnn-cu12>=9,<10
