@@ -108,11 +108,70 @@ Never hardcode or commit API keys. `.env` is ignored by Git. Tests must use mock
 
 The application loads its environment through the central `pydantic-settings` configuration in `backend/app/core/config.py`; `.env.example` lists every configurable variable and its default. `DATABASE_URL`, `SQLITE_BUSY_TIMEOUT_MS`, `WORKER_MODE`, and `MAX_CONCURRENT_JOBS` configure persistence and worker behavior. `WORKER_MODE` is `embedded` by default; `external` disables the API's worker thread. `MAX_CONCURRENT_JOBS` defaults to `1`. `COOKIE_SECURE` defaults to false for local development and true when `APP_ENV=production`; SameSite remains Lax. `ALLOWED_ORIGINS` is a comma-separated origin allowlist and defaults to the Vite origins on port 5173. Unsafe HTTP methods require a matching Origin or Referer.
 
-ASR defaults to `ASR_DEVICE=cpu` with `ASR_COMPUTE_TYPE=int8` for broad compatibility. On an NVIDIA GPU with a compatible CUDA/cuDNN runtime, set these in your untracked `.env` to `ASR_DEVICE=cuda` and `ASR_COMPUTE_TYPE=float16`; the checked-in `.env.example` stays on portable defaults. If Faster-Whisper reports a missing cuBLAS/cuDNN library, it logs a warning and retries that transcription on CPU with `int8`.
+ASR defaults to `ASR_DEVICE=cpu` with `ASR_COMPUTE_TYPE=int8` for broad compatibility. On an NVIDIA GPU with a compatible CUDA/cuDNN runtime, set these in your untracked `.env` to `ASR_DEVICE=cuda` and `ASR_COMPUTE_TYPE=float16`; the checked-in `.env.example` stays on portable defaults. The full GPU setup, including PyTorch, is described in "Optional: GPU Acceleration (NVIDIA)" below. If Faster-Whisper reports a missing cuBLAS/cuDNN library, it logs a warning and retries that transcription on CPU with `int8`.
 
 Logs are newline-delimited JSON and include available request, user, video, and job identifiers without usernames, tokens, passwords, or prompt content. Each request returns an `X-Request-ID` header. LLM completion logs include latency and token counts only. `/health` is a liveness check; `/health/ready` returns 503 with individual dependency checks when the database, FFmpeg executable, writable data directory, or Groq key is unavailable.
 
 Authentication and ingestion limits can be configured with `LOGIN_RATE_LIMIT`, `REGISTER_RATE_LIMIT`, `INGESTION_RATE_LIMIT`, and `QUESTION_RATE_LIMIT` (defaults: 5/minute, 5/minute, 10/hour, and 30/minute). Upload duration and per-user quotas use `MAX_MEDIA_DURATION_SECONDS`, `MAX_VIDEOS_PER_USER`, and `MAX_TOTAL_MINUTES_PER_USER`. `FFPROBE_BINARY` and `SUBPROCESS_TIMEOUT_SECONDS` configure media probing and command timeouts. ASR, upload byte limits, question length, and storage paths are also configurable through backend settings.
+
+## Optional: GPU Acceleration (NVIDIA)
+
+The default setup runs entirely on the CPU and needs no GPU. If you have an NVIDIA GPU, you can move two stages onto it. They use different libraries, so each has its own setting and its own install step:
+
+| Stage | Library | Setting | What it needs |
+|---|---|---|---|
+| Transcription | faster-whisper (CTranslate2) | `ASR_DEVICE`, `ASR_COMPUTE_TYPE` | CUDA 12 cuBLAS and cuDNN libraries |
+| Embeddings and optional reranker | PyTorch (sentence-transformers) | `EMBED_DEVICE` | CUDA build of PyTorch |
+
+Summarization runs on Groq's servers and FFmpeg and text-to-speech run on the CPU, so neither is affected.
+
+**1. Check the driver (once per machine).** `nvidia-smi` should print a table with your GPU. The "CUDA Version" in its top right is the highest CUDA version your driver supports. If the command is not found, install the driver from nvidia.com/drivers first.
+
+```cmd
+nvidia-smi
+```
+
+**2. Install the transcription libraries** in the project's virtual environment (use `python -m pip` instead of `uv pip` if you did not create the environment with uv):
+
+```cmd
+.venv\Scripts\activate
+uv pip install -r requirements-gpu.txt
+```
+
+**3. Install the CUDA build of PyTorch** (only needed to run embeddings on the GPU). Pip installs a CPU-only PyTorch on Windows by default, so replace it with the CUDA build. Use a `cuXXX` index that is not newer than the "CUDA Version" from `nvidia-smi`; `cu130`, `cu128`, and `cu126` are examples. The selector at pytorch.org/get-started/locally lists the current options.
+
+```cmd
+uv pip uninstall torch
+uv pip install torch --index-url https://download.pytorch.org/whl/cu130
+```
+
+With plain pip: `python -m pip uninstall -y torch`, then `python -m pip install torch --index-url https://download.pytorch.org/whl/cu130`.
+
+**4. Turn it on** in your untracked `.env`:
+
+```dotenv
+ASR_DEVICE=cuda
+ASR_COMPUTE_TYPE=float16
+EMBED_DEVICE=auto
+```
+
+`EMBED_DEVICE` accepts `auto` (use the GPU when PyTorch can see one), `cpu`, or `cuda`. If `cuda` is requested but PyTorch cannot use a GPU, the backend logs a warning and uses the CPU. To go back to CPU-only, set `ASR_DEVICE=cpu`, `ASR_COMPUTE_TYPE=int8`, and `EMBED_DEVICE=cpu`.
+
+**5. Verify.** Check that PyTorch sees the GPU (expect a version ending in `+cuXXX`, then `True`):
+
+```cmd
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+Start the backend and read the startup logs. Each model logs the device it loaded on ("Loading Whisper model ... on device: cuda", "Embedding model ... loaded on device: cuda:0"). While a video is processing, `nvidia-smi` should show GPU activity.
+
+If the log still says "CUDA transcription libraries are unavailable; retrying with CPU int8", Windows cannot find the cuBLAS/cuDNN DLLs. Add them to `PATH` in the same Command Prompt before starting the backend:
+
+```cmd
+set PATH=%CD%\.venv\Lib\site-packages\nvidia\cublas\bin;%CD%\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%
+```
+
+On a laptop, plug in power and make sure Windows runs the backend on the NVIDIA GPU rather than the integrated graphics.
 
 ## Running the Backend
 

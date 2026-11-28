@@ -1,0 +1,344 @@
+From c1a28e15d6695b580cb24e41c9bef62b36f9aa15 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 12:52:00 +0200
+Subject: [PATCH] Make GPU acceleration optional with documented setup
+
+- Add EMBED_DEVICE (auto/cpu/cuda) for embeddings and the reranker; an explicit
+  cuda request falls back to cpu with a warning when PyTorch cannot see a GPU.
+- Log the device each model loads on (Whisper, embeddings, reranker).
+- Add requirements-gpu.txt (CUDA 12 cuBLAS/cuDNN for faster-whisper).
+- Add README section "Optional: GPU Acceleration (NVIDIA)" with uv/pip commands.
+- Document EMBED_DEVICE in .env.example and add tests for device resolution.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01E4fVUBHMQze4nX3cphBvXE
+---
+ .env.example                        |  3 ++
+ README.md                           | 61 ++++++++++++++++++++++++++++-
+ backend/app/adapters/device.py      | 30 ++++++++++++++
+ backend/app/adapters/embeddings.py  | 17 +++++++-
+ backend/app/adapters/reranker.py    | 12 +++++-
+ backend/app/adapters/transcriber.py |  6 +++
+ backend/app/core/config.py          |  1 +
+ requirements-gpu.txt                |  7 ++++
+ tests/test_device.py                | 61 +++++++++++++++++++++++++++++
+ 9 files changed, 194 insertions(+), 4 deletions(-)
+ create mode 100644 backend/app/adapters/device.py
+ create mode 100644 requirements-gpu.txt
+ create mode 100644 tests/test_device.py
+
+diff --git a/.env.example b/.env.example
+index fb7875c..3f22006 100644
+--- a/.env.example
++++ b/.env.example
+@@ -25,6 +25,9 @@ ASR_MODEL=base
+ # Use cuda with an NVIDIA GPU and compatible CUDA/cuDNN runtime; otherwise keep cpu.
+ ASR_DEVICE=cpu
+ ASR_COMPUTE_TYPE=int8
++# Device for embeddings and the optional reranker: auto, cpu, or cuda.
++# auto uses the GPU only when a CUDA build of PyTorch is installed (see README, "Optional: GPU acceleration").
++EMBED_DEVICE=auto
+ 
+ # Logging
+ LOG_LEVEL=INFO
+diff --git a/README.md b/README.md
+index cbdbf08..e5fdc85 100644
+--- a/README.md
++++ b/README.md
+@@ -108,12 +108,71 @@ Never hardcode or commit API keys. `.env` is ignored by Git. Tests must use mock
+ 
+ The application loads its environment through the central `pydantic-settings` configuration in `backend/app/core/config.py`; `.env.example` lists every configurable variable and its default. `DATABASE_URL`, `SQLITE_BUSY_TIMEOUT_MS`, `WORKER_MODE`, and `MAX_CONCURRENT_JOBS` configure persistence and worker behavior. `WORKER_MODE` is `embedded` by default; `external` disables the API's worker thread. `MAX_CONCURRENT_JOBS` defaults to `1`. `COOKIE_SECURE` defaults to false for local development and true when `APP_ENV=production`; SameSite remains Lax. `ALLOWED_ORIGINS` is a comma-separated origin allowlist and defaults to the Vite origins on port 5173. Unsafe HTTP methods require a matching Origin or Referer.
+ 
+-ASR defaults to `ASR_DEVICE=cpu` with `ASR_COMPUTE_TYPE=int8` for broad compatibility. On an NVIDIA GPU with a compatible CUDA/cuDNN runtime, set these in your untracked `.env` to `ASR_DEVICE=cuda` and `ASR_COMPUTE_TYPE=float16`; the checked-in `.env.example` stays on portable defaults. If Faster-Whisper reports a missing cuBLAS/cuDNN library, it logs a warning and retries that transcription on CPU with `int8`.
++ASR defaults to `ASR_DEVICE=cpu` with `ASR_COMPUTE_TYPE=int8` for broad compatibility. On an NVIDIA GPU with a compatible CUDA/cuDNN runtime, set these in your untracked `.env` to `ASR_DEVICE=cuda` and `ASR_COMPUTE_TYPE=float16`; the checked-in `.env.example` stays on portable defaults. The full GPU setup, including PyTorch, is described in "Optional: GPU Acceleration (NVIDIA)" below. If Faster-Whisper reports a missing cuBLAS/cuDNN library, it logs a warning and retries that transcription on CPU with `int8`.
+ 
+ Logs are newline-delimited JSON and include available request, user, video, and job identifiers without usernames, tokens, passwords, or prompt content. Each request returns an `X-Request-ID` header. LLM completion logs include latency and token counts only. `/health` is a liveness check; `/health/ready` returns 503 with individual dependency checks when the database, FFmpeg executable, writable data directory, or Groq key is unavailable.
+ 
+ Authentication and ingestion limits can be configured with `LOGIN_RATE_LIMIT`, `REGISTER_RATE_LIMIT`, `INGESTION_RATE_LIMIT`, and `QUESTION_RATE_LIMIT` (defaults: 5/minute, 5/minute, 10/hour, and 30/minute). Upload duration and per-user quotas use `MAX_MEDIA_DURATION_SECONDS`, `MAX_VIDEOS_PER_USER`, and `MAX_TOTAL_MINUTES_PER_USER`. `FFPROBE_BINARY` and `SUBPROCESS_TIMEOUT_SECONDS` configure media probing and command timeouts. ASR, upload byte limits, question length, and storage paths are also configurable through backend settings.
+ 
++## Optional: GPU Acceleration (NVIDIA)
++
++The default setup runs entirely on the CPU and needs no GPU. If you have an NVIDIA GPU, you can move two stages onto it. They use different libraries, so each has its own setting and its own install step:
++
++| Stage | Library | Setting | What it needs |
++|---|---|---|---|
++| Transcription | faster-whisper (CTranslate2) | `ASR_DEVICE`, `ASR_COMPUTE_TYPE` | CUDA 12 cuBLAS and cuDNN libraries |
++| Embeddings and optional reranker | PyTorch (sentence-transformers) | `EMBED_DEVICE` | CUDA build of PyTorch |
++
++Summarization runs on Groq's servers and FFmpeg and text-to-speech run on the CPU, so neither is affected.
++
++**1. Check the driver (once per machine).** `nvidia-smi` should print a table with your GPU. The "CUDA Version" in its top right is the highest CUDA version your driver supports. If the command is not found, install the driver from nvidia.com/drivers first.
++
++```cmd
++nvidia-smi
++```
++
++**2. Install the transcription libraries** in the project's virtual environment (use `python -m pip` instead of `uv pip` if you did not create the environment with uv):
++
++```cmd
++.venv\Scripts\activate
++uv pip install -r requirements-gpu.txt
++```
++
++**3. Install the CUDA build of PyTorch** (only needed to run embeddings on the GPU). Pip installs a CPU-only PyTorch on Windows by default, so replace it with the CUDA build. Use a `cuXXX` index that is not newer than the "CUDA Version" from `nvidia-smi`; `cu130`, `cu128`, and `cu126` are examples. The selector at pytorch.org/get-started/locally lists the current options.
++
++```cmd
++uv pip uninstall torch
++uv pip install torch --index-url https://download.pytorch.org/whl/cu130
++```
++
++With plain pip: `python -m pip uninstall -y torch`, then `python -m pip install torch --index-url https://download.pytorch.org/whl/cu130`.
++
++**4. Turn it on** in your untracked `.env`:
++
++```dotenv
++ASR_DEVICE=cuda
++ASR_COMPUTE_TYPE=float16
++EMBED_DEVICE=auto
++```
++
++`EMBED_DEVICE` accepts `auto` (use the GPU when PyTorch can see one), `cpu`, or `cuda`. If `cuda` is requested but PyTorch cannot use a GPU, the backend logs a warning and uses the CPU. To go back to CPU-only, set `ASR_DEVICE=cpu`, `ASR_COMPUTE_TYPE=int8`, and `EMBED_DEVICE=cpu`.
++
++**5. Verify.** Check that PyTorch sees the GPU (expect a version ending in `+cuXXX`, then `True`):
++
++```cmd
++python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
++```
++
++Start the backend and read the startup logs. Each model logs the device it loaded on ("Loading Whisper model ... on device: cuda", "Embedding model ... loaded on device: cuda:0"). While a video is processing, `nvidia-smi` should show GPU activity.
++
++If the log still says "CUDA transcription libraries are unavailable; retrying with CPU int8", Windows cannot find the cuBLAS/cuDNN DLLs. Add them to `PATH` in the same Command Prompt before starting the backend:
++
++```cmd
++set PATH=%CD%\.venv\Lib\site-packages\nvidia\cublas\bin;%CD%\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%
++```
++
++On a laptop, plug in power and make sure Windows runs the backend on the NVIDIA GPU rather than the integrated graphics.
++
+ ## Running the Backend
+ 
+ Open a Command Prompt at the repository root and start the backend:
+diff --git a/backend/app/adapters/device.py b/backend/app/adapters/device.py
+new file mode 100644
+index 0000000..799741b
+--- /dev/null
++++ b/backend/app/adapters/device.py
+@@ -0,0 +1,30 @@
++import logging
++
++logger = logging.getLogger(__name__)
++
++
++def resolve_torch_device(requested: str | None) -> str | None:
++    """Map the EMBED_DEVICE setting to a value accepted by sentence-transformers.
++
++    Returns None for "auto" so the library picks the best available device. An explicit
++    CUDA request falls back to CPU, with a warning, when PyTorch cannot see a CUDA GPU
++    (for example, when the CPU-only PyTorch build is installed).
++    """
++    value = (requested or "auto").strip().casefold()
++    if value in {"", "auto"}:
++        return None
++    if value.startswith("cuda"):
++        try:
++            import torch
++
++            available = bool(torch.cuda.is_available())
++        except ImportError:
++            available = False
++        if not available:
++            logger.warning(
++                "EMBED_DEVICE=%s requested but PyTorch cannot use a CUDA GPU "
++                "(CPU-only build or missing driver); using cpu",
++                value,
++            )
++            return "cpu"
++    return value
+diff --git a/backend/app/adapters/embeddings.py b/backend/app/adapters/embeddings.py
+index ceea53e..515c44c 100644
+--- a/backend/app/adapters/embeddings.py
++++ b/backend/app/adapters/embeddings.py
+@@ -2,6 +2,8 @@ import hashlib
+ import logging
+ from typing import Any
+ 
++from backend.app.adapters.device import resolve_torch_device
++from backend.app.core.config import settings
+ from backend.app.ports import Embedder
+ 
+ logger = logging.getLogger(__name__)
+@@ -28,7 +30,12 @@ class _LocalFallbackEmbedding:
+ 
+ 
+ class SentenceTransformerEmbedder:
+-    def __init__(self, model_name: str = "BAAI/bge-m3", model: Any | None = None) -> None:
++    def __init__(
++        self,
++        model_name: str = "BAAI/bge-m3",
++        model: Any | None = None,
++        device: str | None = None,
++    ) -> None:
+         if model is not None:
+             self._model = model
+             return
+@@ -36,8 +43,14 @@ class SentenceTransformerEmbedder:
+             from sentence_transformers import SentenceTransformer
+         except ImportError as exc:
+             raise RuntimeError("sentence-transformers is not installed") from exc
++        resolved_device = resolve_torch_device(device if device is not None else settings.embed_device)
+         try:
+-            self._model = SentenceTransformer(model_name)
++            self._model = SentenceTransformer(model_name, device=resolved_device)
++            logger.info(
++                "Embedding model '%s' loaded on device: %s",
++                model_name,
++                getattr(self._model, "device", resolved_device or "auto"),
++            )
+         except Exception as exc:  # pragma: no cover - depends on local environment
+             logger.warning(
+                 "Could not load embedding model '%s'; using local fallback. Reason: %s",
+diff --git a/backend/app/adapters/reranker.py b/backend/app/adapters/reranker.py
+index 2aac6de..acc4c71 100644
+--- a/backend/app/adapters/reranker.py
++++ b/backend/app/adapters/reranker.py
+@@ -1,9 +1,13 @@
++import logging
+ import threading
+ from typing import Any
+ 
++from backend.app.adapters.device import resolve_torch_device
+ from backend.app.core.config import settings
+ from backend.app.ports import Reranker
+ 
++logger = logging.getLogger(__name__)
++
+ 
+ class SentenceTransformerReranker:
+     def __init__(self, model_name: str | None = None, model: Any | None = None) -> None:
+@@ -19,7 +23,13 @@ class SentenceTransformerReranker:
+                         from sentence_transformers import CrossEncoder
+                     except ImportError as exc:
+                         raise RuntimeError("sentence-transformers is not installed") from exc
+-                    self._model = CrossEncoder(self.model_name)
++                    device = resolve_torch_device(settings.embed_device)
++                    self._model = CrossEncoder(self.model_name, device=device)
++                    logger.info(
++                        "Reranker model '%s' loaded on device: %s",
++                        self.model_name,
++                        getattr(self._model, "device", device or "auto"),
++                    )
+         return self._model
+ 
+     def rerank(
+diff --git a/backend/app/adapters/transcriber.py b/backend/app/adapters/transcriber.py
+index 52c5898..67eea88 100644
+--- a/backend/app/adapters/transcriber.py
++++ b/backend/app/adapters/transcriber.py
+@@ -27,6 +27,12 @@ class FasterWhisperTranscriber:
+             from faster_whisper import WhisperModel
+         except ImportError as exc:
+             raise RuntimeError("faster-whisper is not installed") from exc
++        logger.info(
++            "Loading Whisper model '%s' on device: %s (%s)",
++            self.model_name,
++            device,
++            compute_type,
++        )
+         return WhisperModel(
+             self.model_name,
+             device=device,
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index e70f366..7992d49 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -45,6 +45,7 @@ class Settings(BaseSettings):
+     asr_model: str = "base"
+     asr_device: str = "cpu"
+     asr_compute_type: str = "int8"
++    embed_device: str = "auto"
+     max_upload_bytes: int = 2 * 1024 * 1024 * 1024
+     max_media_duration_seconds: int = 7200
+     max_videos_per_user: int = 100
+diff --git a/requirements-gpu.txt b/requirements-gpu.txt
+new file mode 100644
+index 0000000..6463461
+--- /dev/null
++++ b/requirements-gpu.txt
+@@ -0,0 +1,7 @@
++# Optional: NVIDIA CUDA 12 libraries that faster-whisper needs to transcribe on the GPU.
++# Install after requirements.txt:
++#   uv pip install -r requirements-gpu.txt      (or: python -m pip install -r requirements-gpu.txt)
++# PyTorch's CUDA build (used for embeddings) is installed separately because it comes from
++# PyTorch's own package index. See README, "Optional: GPU acceleration (NVIDIA)".
++nvidia-cublas-cu12>=12,<13
++nvidia-cudnn-cu12>=9,<10
+diff --git a/tests/test_device.py b/tests/test_device.py
+new file mode 100644
+index 0000000..91ca4af
+--- /dev/null
++++ b/tests/test_device.py
+@@ -0,0 +1,61 @@
++import sys
++import types
++
++import pytest
++
++from backend.app.adapters.device import resolve_torch_device
++from backend.app.adapters.embeddings import SentenceTransformerEmbedder
++
++
++def _fake_torch(cuda_available: bool) -> types.ModuleType:
++    module = types.ModuleType("torch")
++    module.cuda = types.SimpleNamespace(is_available=lambda: cuda_available)  # type: ignore[attr-defined]
++    return module
++
++
++@pytest.mark.parametrize("value", [None, "", "auto", "AUTO", " auto "])
++def test_auto_lets_the_library_choose(value: str | None) -> None:
++    assert resolve_torch_device(value) is None
++
++
++def test_cpu_is_passed_through() -> None:
++    assert resolve_torch_device("cpu") == "cpu"
++
++
++def test_cuda_is_kept_when_a_gpu_is_available(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(True))
++    assert resolve_torch_device("cuda") == "cuda"
++
++
++def test_cuda_falls_back_to_cpu_without_a_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
++    warnings: list[str] = []
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(False))
++    monkeypatch.setattr(
++        "backend.app.adapters.device.logger",
++        types.SimpleNamespace(warning=lambda message, *args: warnings.append(message % args)),
++    )
++    assert resolve_torch_device("cuda") == "cpu"
++    assert len(warnings) == 1 and "using cpu" in warnings[0]
++
++
++def test_embedder_passes_configured_device_to_sentence_transformers(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    calls: list[dict[str, object]] = []
++
++    class FakeSentenceTransformer:
++        def __init__(self, name: str, **kwargs: object) -> None:
++            calls.append({"name": name, **kwargs})
++            self.device = kwargs.get("device")
++
++    fake_module = types.ModuleType("sentence_transformers")
++    fake_module.SentenceTransformer = FakeSentenceTransformer  # type: ignore[attr-defined]
++    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
++
++    SentenceTransformerEmbedder(device="cpu")
++    SentenceTransformerEmbedder(device="auto")
++
++    assert calls == [
++        {"name": "BAAI/bge-m3", "device": "cpu"},
++        {"name": "BAAI/bge-m3", "device": None},
++    ]
+-- 
+2.43.0
+

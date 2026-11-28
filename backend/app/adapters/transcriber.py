@@ -27,6 +27,12 @@ class FasterWhisperTranscriber:
             from faster_whisper import WhisperModel
         except ImportError as exc:
             raise RuntimeError("faster-whisper is not installed") from exc
+        logger.info(
+            "Loading Whisper model '%s' on device: %s (%s)",
+            self.model_name,
+            device,
+            compute_type,
+        )
         return WhisperModel(
             self.model_name,
             device=device,
